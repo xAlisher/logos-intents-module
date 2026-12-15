@@ -39,6 +39,12 @@ public:
     // Withdraw an open request, or drop a settled result.
     std::string cancel(const std::string& handle, const std::string& receipt);
 
+    // From a provider holding `parent_dispatch`: ask for `intent` as that
+    // request's next hop. Same answer as request(); refused with
+    // unknown_dispatch, not_declared, failed (depth, loop, a second child) or
+    // unavailable (a restricted intent).
+    std::string request_chained(const std::string& parent_dispatch, const std::string& intent, const std::string& params_json);
+
     // ── Providers ───────────────────────────────────────────────────────
     // Answer a request delivered to this module's `deliver` method.
     std::string respond(const std::string& dispatch, bool ok, const std::string& data_json, const std::string& error);

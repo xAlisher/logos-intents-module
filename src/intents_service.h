@@ -48,6 +48,9 @@ public:
     std::string request(const std::string& intent, const std::string& paramsJson);
     std::string result(const std::string& handle, const std::string& receipt);
     std::string cancel(const std::string& handle, const std::string& receipt);
+    // The next hop of a request delivered to the caller (IntentBroker::submitChained).
+    std::string requestChained(const std::string& parentDispatch, const std::string& intent,
+                               const std::string& paramsJson);
 
     // ── Providers: the module a request was delivered to ───────────────
     std::string respond(const std::string& dispatchId, bool ok, const std::string& dataJson,

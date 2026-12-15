@@ -99,6 +99,20 @@ public:
     const std::vector<ParamSpec>& resultSpecFor(const std::string& provider,
                                                 const std::string& intent) const;
     bool isHandoff(const std::string& provider, const std::string& intent) const;
+    // A provider entry with "role": "router": a headless hop that never shows a
+    // screen and answers only after a downstream provider the person consented
+    // to has run (intent chaining).
+    bool isRouter(const std::string& provider, const std::string& intent) const;
+    // Whether `provider` is one of `requester`'s declared direct `dependencies`
+    // (from its metadata.json): a boundary the requester already crosses
+    // without asking anyone.
+    bool isDirectDependency(const std::string& requester, const std::string& provider) const;
+    // What the requester's `uses` entry says it needs the intent for ("a
+    // messaging membership to send"), shown at the head of a chained chooser.
+    // Empty when it says nothing.
+    std::string needOf(const std::string& requester, const std::string& intent) const;
+    // The label to show for a package (its display name, else its name).
+    std::string labelOf(const std::string& name) const;
 
     // "core", "ui_qml" or "shell"; empty for an unknown name.
     std::string typeOf(const std::string& name) const;
@@ -131,6 +145,7 @@ private:
         std::vector<ParamSpec> result;
         bool handoff = false;
         bool web = false;
+        bool router = false;
     };
 
     bool isReservedNamespace(const std::string& intent) const;
@@ -148,6 +163,9 @@ private:
     std::map<std::string, std::vector<ParamSpec>> m_paramsSpec;   // "name/intent"
     std::map<std::string, std::vector<ParamSpec>> m_resultSpec;   // "name/intent"
     std::set<std::string> m_handoff;                               // "name/intent"
+    std::set<std::string> m_router;                                // "name/intent"
+    std::map<std::string, std::set<std::string>> m_deps;           // name -> direct dependencies
+    std::map<std::string, std::string> m_useNeed;                  // "name/intent" -> need
     std::set<std::string> m_webReachable;                          // "name/intent"
     std::map<std::string, int> m_webIntents;                       // intent -> web-reachable entries
     std::vector<std::string> m_diagnostics;

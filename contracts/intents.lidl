@@ -4,6 +4,7 @@ module intents {
   depends []
 
   method request(intent: tstr, params_json: tstr) -> tstr
+  method request_chained(parent_dispatch: tstr, intent: tstr, params_json: tstr) -> tstr
   method result(handle: tstr, receipt: tstr) -> tstr
   method cancel(handle: tstr, receipt: tstr) -> tstr
   method respond(dispatch: tstr, ok: bool, data_json: tstr, error: tstr) -> tstr

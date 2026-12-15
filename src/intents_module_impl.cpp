@@ -140,6 +140,13 @@ std::string IntentsModuleImpl::cancel(const std::string& handle, const std::stri
     return guarded("cancel", [&] { return m_state->service->cancel(handle, receipt); });
 }
 
+std::string IntentsModuleImpl::request_chained(const std::string& parent_dispatch, const std::string& intent,
+                                               const std::string& params_json)
+{
+    return guarded("request_chained",
+                   [&] { return m_state->service->requestChained(parent_dispatch, intent, params_json); });
+}
+
 std::string IntentsModuleImpl::respond(const std::string& dispatch, bool ok,
                                        const std::string& data_json, const std::string& error)
 {

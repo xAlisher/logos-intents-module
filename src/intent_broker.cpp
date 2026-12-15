@@ -178,6 +178,10 @@ IntentBroker::Ticket IntentBroker::submit(const std::string& requester, const st
     r.fromPresenter = fromPresenter;
     r.acceptedAt = now;
     r.phaseSince = now;
+    r.originRequester = requester;
+    r.chain = json::array({json{{"module", displaySafe(requester)},
+                                {"displayName", displaySafe(m_registry.labelOf(requester))},
+                                {"intent", intent}}});
 
     const bool payloadOk = isCanonicalParams(params);
     const std::size_t bytes = payloadOk ? approxBytes(params) : 0;
@@ -282,6 +286,21 @@ void IntentBroker::start(const std::string& id, std::int64_t now)
         return;
     }
 
+    // A headless router the requester already depends on directly is a step
+    // inside a boundary it crosses without asking: no chooser for it. Only when
+    // it is the one router for the intent; anything else is the person's choice.
+    {
+        std::vector<std::string> routers;
+        for (const IntentRegistry::ProviderEntry& e : resolution.found)
+            if (m_registry.isRouter(e.moduleName, intent)) routers.push_back(e.moduleName);
+        if (routers.size() == 1 && m_registry.isDirectDependency(requester, routers.front())) {
+            logLine("routed " + intent + " from " + requester + " to " + routers.front()
+                    + " (a direct dependency): no chooser");
+            selectProvider(id, routers.front(), now);
+            return;
+        }
+    }
+
     // One provider isn't a reason to skip the person, even for the shell's own
     // requests. Only the shell as provider is exempt: a dialog answering itself.
     if (resolution.status == IntentRegistry::Status::Ok) {
@@ -366,12 +385,20 @@ bool IntentBroker::showChoice(const std::string& id, std::int64_t now)
     r->choiceProviders = providers;
     r->choicePresented = true;
     r->phaseSince = now;   // the person's time starts when it's shown
-    r->choiceWorkId = pushWork(json{{"kind", "choose"},
-                                    {"dispatch", id},
-                                    {"intent", r->intent},
-                                    {"requester", displaySafe(r->requester)},
-                                    {"providers", providers}},
-                               WorkTarget{WorkKind::Choose, id});
+    json item{{"kind", "choose"},
+              {"dispatch", id},
+              {"intent", r->intent},
+              {"requester", displaySafe(r->requester)},
+              {"providers", providers}};
+    // A later hop: who asked first, every hop, and what the hop before this one
+    // said it needs it for. All of it attested: names the core gave the broker,
+    // labels from the registry, the need from the asker's own manifest.
+    if (!r->parentDispatch.empty()) {
+        item["originRequester"] = displaySafe(r->originRequester);
+        item["chain"] = r->chain;
+        item["need"] = m_registry.needOf(r->requester, r->intent);
+    }
+    r->choiceWorkId = pushWork(std::move(item), WorkTarget{WorkKind::Choose, id});
     return true;
 }
 
@@ -522,11 +549,12 @@ void IntentBroker::dispatch(const std::string& id, std::int64_t now)
         return;
     }
 
-    // The presenter may raise the provider, if it has a screen; a terminal ignores it.
-    if (r->provider != r->requester) {
-        pushWork(json{{"kind", "present"}, {"provider", r->provider}, {"dispatch", id}});
-        r->didNavigate = true;
-    }
+    // The presenter may raise the provider, if it has a screen; a terminal
+    // ignores it. Only once the provider took it and didn't say to wait
+    // (deliveryOutcome): a hop that passes the request on shows nothing. A
+    // router never shows anything.
+    r->providerIsRouter = m_registry.isRouter(r->provider, r->intent);
+    r->presentOnAccept = r->provider != r->requester && !r->providerIsRouter;
 
     Effect e;
     e.kind = Effect::Kind::Deliver;
@@ -539,7 +567,7 @@ void IntentBroker::dispatch(const std::string& id, std::int64_t now)
 }
 
 void IntentBroker::deliveryOutcome(const std::string& dispatchId, bool reached, bool accepted,
-                                   std::int64_t now)
+                                   std::int64_t now, std::optional<bool> present)
 {
     Request* r = find(dispatchId);
     if (!r || r->phase != Phase::Dispatched || r->floor) return;
@@ -548,8 +576,85 @@ void IntentBroker::deliveryOutcome(const std::string& dispatchId, bool reached, 
         failWithFloor(dispatchId, err::unavailable, Path::EndpointGone, now);
         return;
     }
-    if (accepted) r->providerAccepted = true;
-    else logLine("provider " + r->provider + " did not take " + r->intent + " — it will time out");
+    if (!accepted) {
+        logLine("provider " + r->provider + " did not take " + r->intent + " — it will time out");
+        return;
+    }
+    // A router that asks for a screen breaks its one promise: it ends here.
+    if (r->providerIsRouter && present.value_or(true)) {
+        logLine("refused router " + r->provider + " for " + r->intent + ": a router never presents a screen");
+        finish(dispatchId, false, json(), err::failed, Path::Rejected, now);
+        return;
+    }
+    r->providerAccepted = true;
+    if (r->presentOnAccept && present.value_or(true)) {
+        r->presentOnAccept = false;
+        pushWork(json{{"kind", "present"}, {"provider", r->provider}, {"dispatch", dispatchId}});
+        r->didNavigate = true;
+    }
+}
+
+IntentBroker::ChainedTicket IntentBroker::submitChained(const std::string& module,
+                                                        const std::string& parentDispatch,
+                                                        const std::string& intent,
+                                                        const json& params, std::int64_t now)
+{
+    ChainedTicket out;
+    Request* parent = find(parentDispatch);
+    if (!parent || !awaitsResponseFrom(module, parentDispatch)) {
+        out.error = "unknown_dispatch";
+        return out;
+    }
+    const auto refuse = [&](const std::string& code, const std::string& why) {
+        logLine("refused chained " + forLog(intent, 64) + " from " + module + ": " + why);
+        out.error = code;
+        return out;
+    };
+    if (!isValidName(intent) || !m_registry.declaresUse(module, intent))
+        return refuse(err::notDeclared, "not in its uses");
+    if (parent->usedChainSlot) return refuse(err::failed, "this dispatch already chained once");
+    if (parent->chainDepth + 1 > m_config.maxChainDepth) return refuse(err::failed, "the chain is too deep");
+    // A cycle: the intent or the module already in the chain.
+    for (const json& hop : parent->chain) {
+        if (stringAt(hop, "intent") == intent || stringAt(hop, "module") == module)
+            return refuse(err::failed, "it would loop");
+    }
+    if (intent == parent->intent) return refuse(err::failed, "it would loop");
+    // A restricted intent stays restricted however it is reached: every asker
+    // in the chain must be allowed.
+    if (!m_registry.requesterAllowed(intent, module) || !m_registry.requesterAllowed(intent, parent->originRequester))
+        return refuse(err::unavailable, "a requester in the chain is not permitted");
+    if (!isCanonicalParams(params)) return refuse(err::badRequest, "params are not plain data");
+
+    Request r;
+    r.handle = m_mintId();
+    r.receipt = m_mintId();
+    r.dispatchId = m_mintId();
+    r.requester = module;
+    r.intent = intent;
+    r.params = params;
+    r.paramsBytes = approxBytes(params);
+    // The person's click behind the first hop opened this one too.
+    r.opened = true;
+    r.acceptedAt = now;
+    r.phaseSince = now;
+    r.originRequester = parent->originRequester;
+    r.parentDispatch = parentDispatch;
+    r.chainDepth = parent->chainDepth + 1;
+    r.chain = parent->chain;
+    r.chain.push_back(json{{"module", displaySafe(module)},
+                           {"displayName", displaySafe(m_registry.labelOf(module))},
+                           {"intent", intent}});
+    parent->usedChainSlot = true;
+    parent->activeChild = r.dispatchId;
+
+    const std::string id = r.dispatchId;
+    out.ticket = Ticket{r.handle, r.receipt};
+    m_byHandle[r.handle] = id;
+    m_open.emplace(id, std::move(r));
+    logLine("chained " + intent + " from " + module + " (hop " + std::to_string(parent->chainDepth + 1) + ")");
+    start(id, now);
+    return out;
 }
 
 bool IntentBroker::awaitsResponseFrom(const std::string& module, const std::string& dispatchId) const
@@ -573,6 +678,13 @@ bool IntentBroker::respond(const std::string& responderModule, const std::string
     // `failed`, not bad_request: the requester did nothing wrong.
     if (!isCanonicalValue(data)) {
         logLine("provider " + r->provider + " answered " + r->intent + " with a non-plain or oversized payload");
+        finish(dispatchId, false, json(), err::failed, Path::ProviderResponse, now);
+        return false;
+    }
+    // A router may only say yes on the strength of a hop the person consented to.
+    if (ok && r->providerIsRouter && !r->childConsented) {
+        logLine("refused router " + r->provider + "'s ok for " + r->intent
+                + ": no hop the person consented to has answered");
         finish(dispatchId, false, json(), err::failed, Path::ProviderResponse, now);
         return false;
     }
@@ -783,6 +895,9 @@ void IntentBroker::finish(const std::string& id, bool ok, const json& data,
     const Request r = std::move(it->second);
     m_open.erase(it);   // before anything else: fire once by construction
 
+    // The next hop goes with this one: nothing it would answer has anyone to go to.
+    if (!r.activeChild.empty()) finish(r.activeChild, false, json(), err::cancelled, Path::Abandoned, now);
+
     if (r.choicePresented) dropWorkTarget(r.choiceWorkId);
     if (!r.pendingWorkId.empty()) dropWorkTarget(r.pendingWorkId);
     if (!r.deliverWorkId.empty()) dropWorkTarget(r.deliverWorkId);
@@ -799,13 +914,37 @@ void IntentBroker::finish(const std::string& id, bool ok, const json& data,
         m_effects.push_back(std::move(e));
     }
 
-    // The frontend decides whether to take the person back; it gets the facts.
-    if (r.didNavigate) {
+    // Where the person was taken: by this hop, or by a later one.
+    const std::string navDispatch = r.didNavigate ? id : r.navigatedDispatch;
+    const std::string navProvider = r.didNavigate ? r.provider : r.navigatedProvider;
+    const bool navHandoff = r.didNavigate ? r.isHandoff : r.navigatedHandoff;
+
+    // A later hop tells the hop before it, which is still waiting.
+    // (Cancelled with its parent, it has nobody to tell and nobody to take back.)
+    if (!r.parentDispatch.empty()) {
+        Request* parent = find(r.parentDispatch);
+        if (parent) {
+        parent->activeChild.clear();
+        parent->childSettled = true;
+        parent->phaseSince = now;   // its own short deadline to answer starts now
+        // Consent: a hop the person picked answered yes, or a router below did,
+        // which it could only do on such a hop.
+        if (ok && path == Path::ProviderResponse) parent->childConsented = true;
+        // The screen goes up the chain unless a hop before showed its own.
+        if (!navDispatch.empty() && !parent->didNavigate && parent->navigatedDispatch.empty()) {
+            parent->navigatedDispatch = navDispatch;
+            parent->navigatedProvider = navProvider;
+            parent->navigatedHandoff = navHandoff;
+        }
+        }
+    } else if (!navDispatch.empty()) {
+        // The frontend decides whether to take the person back; it gets the
+        // facts: one `completed`, from the last screen to who asked first.
         pushWork(json{{"kind", "completed"},
-                      {"dispatch", id},
+                      {"dispatch", navDispatch},
                       {"requester", displaySafe(r.requester)},
-                      {"provider", r.provider},
-                      {"handoff", r.isHandoff},
+                      {"provider", navProvider},
+                      {"handoff", navHandoff},
                       {"by", pathName(static_cast<int>(path))}});
     }
 
@@ -853,7 +992,9 @@ void IntentBroker::tick(std::int64_t now)
                 failWithFloor(id, err::cancelled, Path::Deadline, now);
             break;
         case Phase::Dispatched:
-            if (inPhase > (r->providerAccepted ? m_config.backstopMs : m_config.responseMs))
+            // Its next hop runs on its own deadlines; this one waits for it.
+            if (!r->activeChild.empty()) break;
+            if (inPhase > (r->providerAccepted && !r->childSettled ? m_config.backstopMs : m_config.responseMs))
                 finish(id, false, json(), err::timeout, Path::Deadline, now);
             break;
         }

@@ -15,6 +15,7 @@ logos_test(
         test_rules.cpp
         test_registry.cpp
         test_broker.cpp
+        test_chaining.cpp
         test_service.cpp
         test_hardening.cpp
 )

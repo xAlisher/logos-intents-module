@@ -31,6 +31,7 @@ struct BrokerConfig {
     std::int64_t pendingTtlMs = 30 * 60 * 1000; // the pending list, a choice waiting its turn
     std::int64_t resultTtlMs = 10 * 60 * 1000;  // a settled result nobody pulled
     std::int64_t offerCooldownMs = 60 * 1000;   // between install offers for one intent
+    int maxChainDepth = 4;                      // hops in one chain, the first request included
 
     // Per requester.
     int maxOpenPerRequester = 16;
@@ -101,8 +102,24 @@ public:
     bool respond(const std::string& responderModule, const std::string& dispatchId,
                  bool ok, const json& data, const std::string& error, std::int64_t now);
     // How the Deliver effect went: not reached, reached but not taken, or taken.
+    // `present` is the provider's word on whether its screen should come up now
+    // ({"ok": true, "present": false} defers it; absent means yes).
     void deliveryOutcome(const std::string& dispatchId, bool reached, bool accepted,
-                         std::int64_t now);
+                         std::int64_t now, std::optional<bool> present = std::nullopt);
+
+    // ── Chaining ────────────────────────────────────────────────────────
+    // `module`, holding `parentDispatch`, asks for `intent` as the next hop of
+    // the same request: the person's click behind the first hop carries over,
+    // the chain is attested in the chooser, cancelling the first hop cancels
+    // this one, and the person returns once, from the last screen to the first
+    // requester. At most one child per dispatch, `maxChainDepth` hops, no cycle.
+    // Refused: the error code (not_declared, failed, unavailable); else empty.
+    struct ChainedTicket {
+        std::string error;
+        Ticket ticket;
+    };
+    ChainedTicket submitChained(const std::string& module, const std::string& parentDispatch,
+                                const std::string& intent, const json& params, std::int64_t now);
 
     // ── Presenter ───────────────────────────────────────────────────────
     // Drains the work queue.
@@ -159,6 +176,23 @@ private:
         bool providerAccepted = false;
         bool didNavigate = false;
         bool isHandoff = false;
+
+        // ── Chaining ──
+        bool presentOnAccept = false;   // a screen to raise once the provider takes it
+        bool providerIsRouter = false;  // snapshot at dispatch
+        std::string originRequester;    // who asked first; the requester for a root
+        std::string parentDispatch;     // the hop this one is the next of
+        std::string activeChild;        // the next hop while it runs
+        int chainDepth = 1;
+        bool usedChainSlot = false;
+        bool childSettled = false;      // the parent's own short deadline runs again
+        bool childConsented = false;    // a hop the person consented to answered ok
+        json chain = json::array();     // [{module, displayName, intent}] the hops so far
+        // The screen a later hop raised, carried up so the first requester gets
+        // one `completed` from the last screen.
+        std::string navigatedDispatch;
+        std::string navigatedProvider;
+        bool navigatedHandoff = false;
     };
 
     struct Settled {

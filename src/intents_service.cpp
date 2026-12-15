@@ -150,16 +150,19 @@ void IntentsService::run(std::vector<Effect> effects)
                 // The provider answers `deliver` with {"ok": true} when it took it.
                 // Read in place, never copied: the reply is the provider's to shape.
                 bool accepted = false;
+                std::optional<bool> present;
                 if (reached && replyJson.is_string()) {
                     const json r = parseBounded(replyJson.get_ref<const std::string&>(), kReplyLimits);
                     accepted = boolAt(r, "ok").value_or(false);
+                    present = boolAt(r, "present");
                 } else if (reached) {
                     accepted = boolAt(replyJson, "ok").value_or(false);
+                    present = boolAt(replyJson, "present");
                 }
                 std::vector<Effect> more;
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
-                    m_broker.deliveryOutcome(dispatchId, reached, accepted, m_clock());
+                    m_broker.deliveryOutcome(dispatchId, reached, accepted, m_clock(), present);
                     more = m_broker.takeEffects();
                 }
                 run(std::move(more));
@@ -231,6 +234,33 @@ std::string IntentsService::cancel(const std::string& handle, const std::string&
     }
     run(std::move(effects));
     return reply(ok);
+}
+
+std::string IntentsService::requestChained(const std::string& parentDispatch, const std::string& intent,
+                                          const std::string& paramsJson)
+{
+    std::vector<Effect> effects;
+    json out;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const std::string who = requesterForCaller();
+        // Nothing it sent is read unless it holds the dispatch and declares the intent.
+        if (who.empty() || !m_broker.awaitsResponseFrom(who, parentDispatch))
+            return refusal("unknown_dispatch");
+        if (!isValidName(intent) || !m_registry.declaresUse(who, intent)) return refusal(err::notDeclared);
+        const std::int64_t now = m_clock();
+        if (!m_broker.admit(who, now)) return refusal(err::failed);
+        const json params = paramsJson.empty() ? json::object() : parseBounded(paramsJson, kPayloadLimits);
+        const IntentBroker::ChainedTicket t = m_broker.submitChained(who, parentDispatch, intent, params, now);
+        if (!t.error.empty()) return refusal(t.error);
+        for (Effect& e : m_broker.takeEffects()) {
+            if (e.kind == Effect::Kind::Settled) m_deferredSettled.push_back(std::move(e));
+            else effects.push_back(std::move(e));
+        }
+        out = json{{"ok", true}, {"handle", t.ticket.handle}, {"receipt", t.ticket.receipt}};
+    }
+    run(std::move(effects));
+    return out.dump();
 }
 
 // ── Providers ────────────────────────────────────────────────────────────────

@@ -183,10 +183,14 @@ void IntentRegistry::dropPackage(const std::string& name)
             m_paramsSpec.erase(k);
             m_resultSpec.erase(k);
             m_handoff.erase(k);
+            m_router.erase(k);
             if (m_webReachable.erase(k) && --m_webIntents[intent] <= 0) m_webIntents.erase(intent);
         }
         m_provides.erase(p);
     }
+    if (const auto u = m_uses.find(name); u != m_uses.end())
+        for (const std::string& intent : u->second) m_useNeed.erase(key(name, intent));
+    m_deps.erase(name);
     m_uses.erase(name);
     m_entries.erase(name);
     m_types.erase(name);
@@ -246,6 +250,7 @@ void IntentRegistry::declareShell(const std::string& shellName,
             m_paramsSpec.erase(k);
             m_resultSpec.erase(k);
             m_handoff.erase(k);
+            m_router.erase(k);
             if (m_webReachable.erase(k) && --m_webIntents[*it] <= 0) m_webIntents.erase(*it);
             it = intentSet.erase(it);
         }
@@ -261,6 +266,9 @@ void IntentRegistry::resetPackages()
     m_paramsSpec.clear();
     m_resultSpec.clear();
     m_handoff.clear();
+    m_router.clear();
+    m_deps.clear();
+    m_useNeed.clear();
     m_webReachable.clear();
     m_webIntents.clear();
     m_diagnostics.clear();
@@ -321,6 +329,9 @@ std::vector<std::string> IntentRegistry::parseUses(const json* raw, const std::s
         if (cardinality && !(cardinality->is_string() && cardinality->get<std::string>() == "single"))
             diagnose(name + ": 'uses' intent '" + intent
                      + "' requests an unsupported cardinality — treated as 'single'");
+        // A label only, never a decision: plain text, one line, cut short.
+        const std::string need = stringAt(entry, "need");
+        if (!need.empty()) m_useNeed[key(name, intent)] = displaySafe(forLog(need, 80));
         out.push_back(intent);
     }
     return out;
@@ -388,6 +399,12 @@ std::vector<IntentRegistry::Provide> IntentRegistry::parseProvides(const json* r
             if (w->is_boolean()) p.web = w->get<bool>();
             else diagnose(name + ": '" + p.intent + "' declares web as a non-boolean — treated as false");
         }
+        if (const json* role = findKey(entry, "role")) {
+            const std::string r = role->is_string() ? role->get<std::string>() : std::string();
+            if (r == "router") p.router = true;
+            else if (r != "handler")
+                diagnose(name + ": '" + p.intent + "' declares an unknown role — treated as 'handler'");
+        }
         out.push_back(std::move(p));
     }
     return out;
@@ -446,9 +463,25 @@ void IntentRegistry::ingest(const std::string& name, const json& metadata,
         if (!p.params.empty()) m_paramsSpec[k] = std::move(p.params);
         if (!p.result.empty()) m_resultSpec[k] = std::move(p.result);
         if (p.handoff) m_handoff.insert(k);
+        // A router is a core module with no screen: an app's backend can't be one.
+        if (p.router) {
+            if (findKey(metadata, "view_module") || boolAt(metadata, "intent_provider").value_or(false))
+                diagnose(name + ": '" + p.intent + "' declares role router, but an app's backend can't be one — treated as 'handler'");
+            else
+                m_router.insert(k);
+        }
         if (p.web && m_webReachable.insert(k).second) ++m_webIntents[p.intent];
     }
     if (!uses.empty()) m_uses[name] = std::set<std::string>(uses.begin(), uses.end());
+    // Direct dependencies: names only, either shape the builder accepts.
+    if (const json* deps = findKey(metadata, "dependencies"); deps && deps->is_array()) {
+        std::set<std::string> names;
+        for (const json& d : *deps) {
+            const std::string dep = d.is_string() ? d.get<std::string>() : stringAt(d, "name");
+            if (isValidPackageName(dep) && names.size() < kMaxEntries) names.insert(dep);
+        }
+        if (!names.empty()) m_deps[name] = std::move(names);
+    }
 }
 
 void IntentRegistry::setRestrictions(const std::map<std::string, std::vector<std::string>>& restricted)
@@ -519,6 +552,29 @@ const std::vector<IntentRegistry::ParamSpec>& IntentRegistry::resultSpecFor(
 bool IntentRegistry::isHandoff(const std::string& provider, const std::string& intent) const
 {
     return m_handoff.count(key(provider, intent)) > 0;
+}
+
+bool IntentRegistry::isRouter(const std::string& provider, const std::string& intent) const
+{
+    return m_router.count(key(provider, intent)) > 0;
+}
+
+bool IntentRegistry::isDirectDependency(const std::string& requester, const std::string& provider) const
+{
+    const auto it = m_deps.find(requester);
+    return it != m_deps.end() && it->second.count(provider) > 0;
+}
+
+std::string IntentRegistry::needOf(const std::string& requester, const std::string& intent) const
+{
+    const auto it = m_useNeed.find(key(requester, intent));
+    return it == m_useNeed.end() ? std::string() : it->second;
+}
+
+std::string IntentRegistry::labelOf(const std::string& name) const
+{
+    const auto it = m_entries.find(name);
+    return it == m_entries.end() || it->second.displayName.empty() ? name : it->second.displayName;
 }
 
 std::string IntentRegistry::typeOf(const std::string& name) const

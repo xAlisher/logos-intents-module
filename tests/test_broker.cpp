@@ -153,6 +153,9 @@ LOGOS_TEST(a_delivery_to_another_module_is_presented_and_completed)
     World w;
     const auto t = w.ask();
     const auto d = pick(w, "signer_ui_backend");
+    // Raised once the provider took it, not before (it may pass it on instead).
+    LOGOS_ASSERT_TRUE(workOfKind(w.takeWork(), "present").empty());
+    w.broker.deliveryOutcome(d.dispatchId, true, true, w.now);
     const auto present = workOfKind(w.takeWork(), "present");
     LOGOS_ASSERT_EQ(present.size(), std::size_t(1));
     LOGOS_ASSERT_EQ(present[0]["provider"].get<std::string>(), std::string("signer_ui_backend"));
